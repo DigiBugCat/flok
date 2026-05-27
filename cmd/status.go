@@ -21,7 +21,7 @@ var statusCmd = &cobra.Command{
 			return nil
 		}
 		for _, s := range sessions {
-			fmt.Printf("%s\n  alpha:  %s\n  beta:   %s\n  status: %s\n", s.Name, s.Alpha, s.Beta, s.Status)
+			fmt.Printf("%s\n  alpha:  %s\n  beta:   %s\n  status: %s\n", s.Name, s.Alpha.Display(), s.Beta.Display(), s.Status)
 		}
 		return nil
 	},

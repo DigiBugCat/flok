@@ -23,6 +23,39 @@ var DefaultIgnores = []string{
 	".vscode",
 }
 
+// listTemplate is a pipe-delimited per-session template. The order of fields
+// here is the public contract between Mutagen and our parser.
+// Fields: name | status | alpha-spec | beta-spec
+// where each spec is "<protocol>|<user>|<host>|<path>".
+const listTemplate = `{{range .}}{{.Name}}|{{.Status}}|{{.Alpha.Protocol}}|{{.Alpha.User}}|{{.Alpha.Host}}|{{.Alpha.Path}}|{{.Beta.Protocol}}|{{.Beta.User}}|{{.Beta.Host}}|{{.Beta.Path}}` + "\n" + `{{end}}`
+
+// Session is a minimal view of a Mutagen sync session.
+type Session struct {
+	Name   string
+	Status string
+	Alpha  Endpoint
+	Beta   Endpoint
+}
+
+// Endpoint describes one side of a sync session.
+type Endpoint struct {
+	Protocol string // "Local", "SSH", etc.
+	User     string
+	Host     string
+	Path     string
+}
+
+// Display returns a human-readable form (path for local, user@host:path for SSH).
+func (e Endpoint) Display() string {
+	if e.Host == "" {
+		return e.Path
+	}
+	if e.User != "" {
+		return fmt.Sprintf("%s@%s:%s", e.User, e.Host, e.Path)
+	}
+	return fmt.Sprintf("%s:%s", e.Host, e.Path)
+}
+
 // Create starts a new bidirectional sync session.
 // alpha and beta are Mutagen endpoint strings (local path or user@host:path).
 func Create(name, alpha, beta string, extraIgnores []string) error {
@@ -41,7 +74,6 @@ func Create(name, alpha, beta string, extraIgnores []string) error {
 
 // Terminate stops and removes a sync session by name. Missing sessions are not an error.
 func Terminate(name string) error {
-	// Check whether the session exists; mutagen errors out hard otherwise.
 	exists, err := Exists(name)
 	if err != nil {
 		return err
@@ -60,66 +92,56 @@ func Resume(name string) error { return run("sync", "resume", name) }
 
 // Exists reports whether a session with the given name exists.
 func Exists(name string) (bool, error) {
-	out, err := output("sync", "list")
+	sessions, err := all()
 	if err != nil {
 		return false, err
 	}
-	// `mutagen sync list` prints sessions in a multi-line block per session
-	// with a "Name: <n>" field. Match it line-anchored to avoid false positives.
-	needle := "Name: " + name
-	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) == needle {
+	for _, s := range sessions {
+		if s.Name == name {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-// Session is a minimal view of a Mutagen sync session.
-type Session struct {
-	Name   string
-	Alpha  string
-	Beta   string
-	Status string
-}
-
 // List returns sessions whose names start with "flok-".
 func List() ([]Session, error) {
-	out, err := output("sync", "list")
+	sessions, err := all()
 	if err != nil {
 		return nil, err
 	}
-	return parseList(out), nil
+	var out []Session
+	for _, s := range sessions {
+		if strings.HasPrefix(s.Name, "flok-") {
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 
-func parseList(out string) []Session {
+// all returns every session known to the local mutagen daemon.
+func all() ([]Session, error) {
+	out, err := output("sync", "list", "--template", listTemplate)
+	if err != nil {
+		return nil, err
+	}
 	var sessions []Session
-	var cur *Session
-	flush := func() {
-		if cur != nil && strings.HasPrefix(cur.Name, "flok-") {
-			sessions = append(sessions, *cur)
-		}
-		cur = nil
-	}
 	for _, line := range strings.Split(out, "\n") {
-		trim := strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(trim, "Name:"):
-			flush()
-			cur = &Session{Name: strings.TrimSpace(strings.TrimPrefix(trim, "Name:"))}
-		case cur != nil && strings.HasPrefix(trim, "URL:"):
-			url := strings.TrimSpace(strings.TrimPrefix(trim, "URL:"))
-			if cur.Alpha == "" {
-				cur.Alpha = url
-			} else if cur.Beta == "" {
-				cur.Beta = url
-			}
-		case cur != nil && strings.HasPrefix(trim, "Status:"):
-			cur.Status = strings.TrimSpace(strings.TrimPrefix(trim, "Status:"))
+		if line == "" {
+			continue
 		}
+		fields := strings.Split(line, "|")
+		if len(fields) < 10 {
+			continue
+		}
+		sessions = append(sessions, Session{
+			Name:   fields[0],
+			Status: fields[1],
+			Alpha:  Endpoint{Protocol: fields[2], User: fields[3], Host: fields[4], Path: fields[5]},
+			Beta:   Endpoint{Protocol: fields[6], User: fields[7], Host: fields[8], Path: fields[9]},
+		})
 	}
-	flush()
-	return sessions
+	return sessions, nil
 }
 
 func run(args ...string) error {
