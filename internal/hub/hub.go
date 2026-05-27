@@ -123,12 +123,12 @@ func (h *Hub) ListPaths(bundle string) ([]PathEntry, error) {
 	if err := ValidateBundleName(bundle); err != nil {
 		return nil, err
 	}
-	// Print "<id> <tilde-path>" per entry. Using a sentinel separator avoids
-	// fragility with paths that contain unusual characters; tilde-form paths
-	// are stored as-written and may legitimately contain spaces.
+	// Print "<id>\t<tilde-path>" per entry. `find` handles missing/empty dirs
+	// without shell-glob errors (zsh `nomatch` makes a bare `paths/*` fail when
+	// the directory is empty, e.g. immediately after removing the last path).
 	cmd := fmt.Sprintf(
-		`if [ -d ~/.flok/bundles/%s/paths ]; then for f in ~/.flok/bundles/%s/paths/*; do [ -f "$f" ] && printf '%%s\t%%s\n' "$(basename "$f")" "$(cat "$f")"; done; fi`,
-		bundle, bundle,
+		`find ~/.flok/bundles/%s/paths -maxdepth 1 -type f 2>/dev/null | while IFS= read -r f; do printf '%%s\t%%s\n' "$(basename "$f")" "$(cat "$f")"; done`,
+		bundle,
 	)
 	out, err := h.ssh(cmd)
 	if err != nil {
