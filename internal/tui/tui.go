@@ -2,9 +2,12 @@ package tui
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"sort"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
@@ -65,12 +68,23 @@ type model struct {
 	cursor   int
 	width    int
 	height   int
+
+	hubInput      textinput.Model
+	hubSubmitting bool   // true while shelling out to `flok hub set`
+	hubSetupErr   string // last failure message from hub setup
 }
 
 func initialModel() model {
+	ti := textinput.New()
+	ti.Placeholder = "you@homemac"
+	ti.CharLimit = 128
+	ti.Width = 32
+	ti.Prompt = "› "
+	ti.Focus()
 	return model{
 		state:    stateLoading,
 		expanded: map[string]bool{},
+		hubInput: ti,
 	}
 }
 
@@ -84,6 +98,10 @@ type loadedMsg struct {
 type errMsg struct{ err error }
 
 type noHubMsg struct{}
+
+type hubSetDoneMsg struct{}
+
+type hubSetFailedMsg struct{ err error }
 
 // ---- Commands ----
 
@@ -132,9 +150,28 @@ func loadCmd() tea.Msg {
 	return loadedMsg{hub: cfg.Hub, bundles: out}
 }
 
+// setHubCmd shells out to `flok hub set <addr>`. The TUI is suspended for the
+// duration, which is necessary because the underlying flow may prompt for SSH
+// keys / passwords (ssh-copy-id) — those need a real terminal session.
+func setHubCmd(addr string) tea.Cmd {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		exe = "flok"
+	}
+	c := exec.Command(exe, "hub", "set", addr)
+	return tea.ExecProcess(c, func(err error) tea.Msg {
+		if err != nil {
+			return hubSetFailedMsg{err: err}
+		}
+		return hubSetDoneMsg{}
+	})
+}
+
 // ---- tea.Model ----
 
-func (m model) Init() tea.Cmd { return loadCmd }
+func (m model) Init() tea.Cmd {
+	return tea.Batch(loadCmd, textinput.Blink)
+}
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -155,51 +192,90 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case noHubMsg:
 		m.state = stateNoHub
-		return m, nil
+		m.hubInput.Focus()
+		return m, textinput.Blink
 
 	case errMsg:
 		m.state = stateError
 		m.err = msg.err
 		return m, nil
 
+	case hubSetDoneMsg:
+		m.hubSubmitting = false
+		m.hubSetupErr = ""
+		m.state = stateLoading
+		return m, loadCmd
+
+	case hubSetFailedMsg:
+		m.hubSubmitting = false
+		m.hubSetupErr = msg.err.Error()
+		m.hubInput.Focus()
+		return m, textinput.Blink
+
 	case tea.KeyMsg:
-		switch msg.String() {
-		case "q", "esc", "ctrl+c":
-			return m, tea.Quit
-		case "r":
-			if m.state != stateLoading {
-				m.state = stateLoading
-				return m, loadCmd
-			}
-		case "up", "k":
-			if m.cursor > 0 {
-				m.cursor--
-			}
-		case "down", "j":
-			if m.cursor < len(m.rows)-1 {
-				m.cursor++
-			}
-		case "g":
-			m.cursor = 0
-		case "G":
-			m.cursor = max(0, len(m.rows)-1)
-		case "enter", " ", "right", "l":
-			m.expandCursor(true)
-		case "left", "h":
-			m.expandCursor(false)
-		case "tab":
-			m.toggleCursor()
-		case "E":
-			for _, b := range m.bundles {
-				m.expanded[b.Name] = true
-			}
-			m.rebuildRows()
-		case "C":
-			m.expanded = map[string]bool{}
-			m.rebuildRows()
-		}
+		return m.handleKey(msg)
 	}
 	return m, nil
+}
+
+func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.state == stateNoHub {
+		return m.handleNoHubKey(msg)
+	}
+	switch msg.String() {
+	case "q", "esc", "ctrl+c":
+		return m, tea.Quit
+	case "r":
+		if m.state != stateLoading {
+			m.state = stateLoading
+			return m, loadCmd
+		}
+	case "up", "k":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+	case "down", "j":
+		if m.cursor < len(m.rows)-1 {
+			m.cursor++
+		}
+	case "g":
+		m.cursor = 0
+	case "G":
+		m.cursor = max(0, len(m.rows)-1)
+	case "enter", " ", "right", "l":
+		m.expandCursor(true)
+	case "left", "h":
+		m.expandCursor(false)
+	case "tab":
+		m.toggleCursor()
+	case "E":
+		for _, b := range m.bundles {
+			m.expanded[b.Name] = true
+		}
+		m.rebuildRows()
+	case "C":
+		m.expanded = map[string]bool{}
+		m.rebuildRows()
+	}
+	return m, nil
+}
+
+func (m model) handleNoHubKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c", "esc":
+		return m, tea.Quit
+	case "enter":
+		addr := strings.TrimSpace(m.hubInput.Value())
+		if addr == "" || m.hubSubmitting {
+			return m, nil
+		}
+		m.hubSubmitting = true
+		m.hubSetupErr = ""
+		return m, setHubCmd(addr)
+	}
+	var cmd tea.Cmd
+	m.hubInput, cmd = m.hubInput.Update(msg)
+	return m, cmd
 }
 
 // expandCursor expands (open=true) or collapses (open=false) the bundle at the cursor.
@@ -330,9 +406,20 @@ func (m model) bodyView() string {
 	case stateLoading:
 		return mutedStyle.Render("loading bundles from hub…")
 	case stateNoHub:
-		msg := "No hub is configured.\n\n" +
-			helpStyle.Render("Run: ") + keyStyle.Render("flok hub set <user@host>")
-		return cardStyle.Render(msg)
+		lines := []string{
+			"Configure a hub to get started.",
+			"",
+			helpStyle.Render("SSH-reachable host that will hold canonical bundle copies."),
+			"",
+			m.hubInput.View(),
+		}
+		if m.hubSubmitting {
+			lines = append(lines, "", mutedStyle.Render("connecting…"))
+		}
+		if m.hubSetupErr != "" {
+			lines = append(lines, "", errStyle.Render("✗ ")+m.hubSetupErr)
+		}
+		return cardStyle.Render(strings.Join(lines, "\n"))
 	case stateError:
 		return cardStyle.
 			BorderForeground(lipgloss.Color("#F87171")).
@@ -447,13 +534,22 @@ func (m model) renderRow(r row, selected bool) string {
 }
 
 func (m model) footerView() string {
-	hints := []struct{ key, desc string }{
-		{"↑↓", "move"},
-		{"⏎", "expand"},
-		{"tab", "toggle"},
-		{"E/C", "expand/collapse all"},
-		{"r", "refresh"},
-		{"q", "quit"},
+	var hints []struct{ key, desc string }
+	switch m.state {
+	case stateNoHub:
+		hints = []struct{ key, desc string }{
+			{"⏎", "connect"},
+			{"esc", "quit"},
+		}
+	default:
+		hints = []struct{ key, desc string }{
+			{"↑↓", "move"},
+			{"⏎", "expand"},
+			{"tab", "toggle"},
+			{"E/C", "expand/collapse all"},
+			{"r", "refresh"},
+			{"q", "quit"},
+		}
 	}
 	parts := make([]string, 0, len(hints))
 	for _, h := range hints {
