@@ -1,0 +1,4 @@
+/flok
+*.test
+*.out
+.DS_Store
