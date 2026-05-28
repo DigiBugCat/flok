@@ -35,7 +35,7 @@ func ValidateBundleName(name string) error {
 // ssh runs a remote command and returns stdout. Stderr is included in the
 // returned error message on failure.
 func (h *Hub) ssh(remoteCmd string) (string, error) {
-	cmd := exec.Command("ssh", "-o", "BatchMode=yes", h.Addr, remoteCmd)
+	cmd := exec.Command("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", h.Addr, remoteCmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

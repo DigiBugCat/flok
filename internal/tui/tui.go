@@ -2,8 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
 	"sort"
 	"strings"
 
@@ -69,9 +67,11 @@ type model struct {
 	width    int
 	height   int
 
-	hubInput      textinput.Model
-	hubSubmitting bool   // true while shelling out to `flok hub set`
-	hubSetupErr   string // last failure message from hub setup
+	hubInput        textinput.Model
+	hubSubmitting   bool   // true while pinging the candidate hub
+	hubSetupErr     string // last failure message from hub setup
+	hubSetupAuth    bool   // last failure was an auth/key error
+	hubSetupAddr    string // address that triggered the last failure
 }
 
 func initialModel() model {
@@ -101,7 +101,11 @@ type noHubMsg struct{}
 
 type hubSetDoneMsg struct{}
 
-type hubSetFailedMsg struct{ err error }
+type hubSetFailedMsg struct {
+	err    error
+	isAuth bool
+	addr   string
+}
 
 // ---- Commands ----
 
@@ -150,21 +154,36 @@ func loadCmd() tea.Msg {
 	return loadedMsg{hub: cfg.Hub, bundles: out}
 }
 
-// setHubCmd shells out to `flok hub set <addr>`. The TUI is suspended for the
-// duration, which is necessary because the underlying flow may prompt for SSH
-// keys / passwords (ssh-copy-id) — those need a real terminal session.
-func setHubCmd(addr string) tea.Cmd {
-	exe, err := os.Executable()
-	if err != nil || exe == "" {
-		exe = "flok"
-	}
-	c := exec.Command(exe, "hub", "set", addr)
-	return tea.ExecProcess(c, func(err error) tea.Msg {
+// pingHubCmd verifies SSH connectivity to addr and saves it as the hub on
+// success. Stays in-process — no terminal hand-off, so the TUI keeps owning
+// the screen. Key-based auth must already work; if it doesn't, the failure
+// message tells the user how to fix it.
+func pingHubCmd(addr string) tea.Cmd {
+	return func() tea.Msg {
+		h := hub.New(addr)
+		if err := h.Ping(); err != nil {
+			return hubSetFailedMsg{err: err, isAuth: looksLikeAuthError(err), addr: addr}
+		}
+		cfg, err := config.Load()
 		if err != nil {
-			return hubSetFailedMsg{err: err}
+			return hubSetFailedMsg{err: err, addr: addr}
+		}
+		cfg.Hub = addr
+		if err := config.Save(cfg); err != nil {
+			return hubSetFailedMsg{err: err, addr: addr}
 		}
 		return hubSetDoneMsg{}
-	})
+	}
+}
+
+func looksLikeAuthError(err error) bool {
+	msg := err.Error()
+	for _, marker := range []string{"Permission denied", "publickey", "password", "authentication failed"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- tea.Model ----
@@ -209,6 +228,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case hubSetFailedMsg:
 		m.hubSubmitting = false
 		m.hubSetupErr = msg.err.Error()
+		m.hubSetupAuth = msg.isAuth
+		m.hubSetupAddr = msg.addr
 		m.hubInput.Focus()
 		return m, textinput.Blink
 
@@ -271,7 +292,8 @@ func (m model) handleNoHubKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.hubSubmitting = true
 		m.hubSetupErr = ""
-		return m, setHubCmd(addr)
+		m.hubSetupAuth = false
+		return m, pingHubCmd(addr)
 	}
 	var cmd tea.Cmd
 	m.hubInput, cmd = m.hubInput.Update(msg)
@@ -414,10 +436,16 @@ func (m model) bodyView() string {
 			m.hubInput.View(),
 		}
 		if m.hubSubmitting {
-			lines = append(lines, "", mutedStyle.Render("connecting…"))
-		}
-		if m.hubSetupErr != "" {
+			lines = append(lines, "", mutedStyle.Render("connecting to "+m.hubInput.Value()+"…"))
+		} else if m.hubSetupErr != "" {
 			lines = append(lines, "", errStyle.Render("✗ ")+m.hubSetupErr)
+			if m.hubSetupAuth && m.hubSetupAddr != "" {
+				lines = append(lines,
+					"",
+					helpStyle.Render("Set up key auth from a terminal, then retry:"),
+					"  "+keyStyle.Render("ssh-copy-id "+m.hubSetupAddr),
+				)
+			}
 		}
 		return cardStyle.Render(strings.Join(lines, "\n"))
 	case stateError:
