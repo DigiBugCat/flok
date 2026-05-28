@@ -60,6 +60,7 @@ type model struct {
 	state    loadState
 	err      error
 	hubAddr  string
+	hubName  string
 	bundles  []bundleView
 	expanded map[string]bool
 	rows     []row
@@ -92,6 +93,7 @@ func initialModel() model {
 
 type loadedMsg struct {
 	hub     string
+	hubName string
 	bundles []bundleView
 }
 
@@ -151,7 +153,7 @@ func loadCmd() tea.Msg {
 		}
 		out = append(out, bv)
 	}
-	return loadedMsg{hub: cfg.Hub, bundles: out}
+	return loadedMsg{hub: cfg.Hub, hubName: cfg.HubName, bundles: out}
 }
 
 // pingHubCmd verifies SSH connectivity to addr and saves it as the hub on
@@ -169,6 +171,7 @@ func pingHubCmd(addr string) tea.Cmd {
 			return hubSetFailedMsg{err: err, addr: addr}
 		}
 		cfg.Hub = addr
+		cfg.HubName, _ = h.Hostname() // best-effort
 		if err := config.Save(cfg); err != nil {
 			return hubSetFailedMsg{err: err, addr: addr}
 		}
@@ -202,6 +205,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case loadedMsg:
 		m.state = stateLoaded
 		m.hubAddr = msg.hub
+		m.hubName = msg.hubName
 		m.bundles = msg.bundles
 		m.rebuildRows()
 		if m.cursor >= len(m.rows) {
@@ -418,7 +422,7 @@ func (m model) headerView() string {
 	case stateError:
 		right = errStyle.Render("error")
 	case stateLoaded:
-		right = hubLabelStyle.Render("hub ") + hubStyle.Render(m.hubAddr)
+		right = hubLabelStyle.Render("hub ") + hubStyle.Render(hub.DisplayName(m.hubAddr, m.hubName))
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Center, title, "  ", right)
 }

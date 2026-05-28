@@ -57,6 +57,30 @@ func (h *Hub) Ping() error {
 	return nil
 }
 
+// Hostname returns the remote machine's `hostname` output. Used as the
+// friendly display name for the hub.
+func (h *Hub) Hostname() (string, error) {
+	out, err := h.ssh("hostname")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// DisplayName formats a hub for human display. If name is non-empty and
+// differs from the host portion of addr, returns "name (host)"; otherwise
+// just the host portion of addr.
+func DisplayName(addr, name string) string {
+	host := addr
+	if i := strings.LastIndex(addr, "@"); i >= 0 {
+		host = addr[i+1:]
+	}
+	if name == "" || name == host {
+		return host
+	}
+	return fmt.Sprintf("%s (%s)", name, host)
+}
+
 // BundleExists returns true if the bundle directory exists on the hub.
 func (h *Hub) BundleExists(name string) (bool, error) {
 	if err := ValidateBundleName(name); err != nil {

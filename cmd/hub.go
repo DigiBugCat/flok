@@ -51,10 +51,11 @@ and runs ssh-copy-id on your behalf.`,
 			return err
 		}
 		cfg.Hub = addr
+		cfg.HubName, _ = h.Hostname() // best-effort; not fatal if it fails
 		if err := config.Save(cfg); err != nil {
 			return err
 		}
-		fmt.Printf("hub set: %s\n", addr)
+		fmt.Printf("hub registered: %s\n", hub.DisplayName(cfg.Hub, cfg.HubName))
 		return nil
 	},
 }
@@ -72,7 +73,7 @@ var hubShowCmd = &cobra.Command{
 			fmt.Println("(no hub configured)")
 			return nil
 		}
-		fmt.Println(cfg.Hub)
+		fmt.Println(hub.DisplayName(cfg.Hub, cfg.HubName))
 		return nil
 	},
 }

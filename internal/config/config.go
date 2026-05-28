@@ -9,7 +9,8 @@ import (
 )
 
 type Config struct {
-	Hub string `toml:"hub"` // user@host
+	Hub     string `toml:"hub"`                // user@host used to SSH
+	HubName string `toml:"hub_name,omitempty"` // remote `hostname`, captured at registration time
 }
 
 func path() (string, error) {
