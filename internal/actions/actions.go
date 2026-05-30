@@ -103,7 +103,9 @@ func NewBundle(addr, name string) error {
 // false, AddPath returns ErrHubNonEmpty rather than silently merging into it.
 // On a mutagen failure it rolls back the hub-side record so the hub does not
 // accumulate orphaned entries. Returns the created entry and its session name.
-func AddPath(addr, bundle, rawLocalPath string, force bool) (hub.PathEntry, string, error) {
+// ignores are extra mutagen ignore patterns applied to this session (e.g. to
+// keep a credential file out of the sync).
+func AddPath(addr, bundle, rawLocalPath string, force bool, ignores ...string) (hub.PathEntry, string, error) {
 	if err := hub.ValidateBundleName(bundle); err != nil {
 		return hub.PathEntry{}, "", err
 	}
@@ -156,7 +158,7 @@ func AddPath(addr, bundle, rawLocalPath string, force bool) (hub.PathEntry, stri
 
 	sessionName := paths.SessionName(bundle, tildePath)
 	hubEndpoint := fmt.Sprintf("%s:%s", addr, hub.RemoteSyncPath(tildePath))
-	if err := mutagen.Create(sessionName, expanded, hubEndpoint, nil); err != nil {
+	if err := mutagen.Create(sessionName, expanded, hubEndpoint, ignores); err != nil {
 		// Best-effort rollback so the hub doesn't accumulate orphaned records.
 		_ = h.RemovePath(bundle, tildePath)
 		return hub.PathEntry{}, "", fmt.Errorf("starting mutagen session: %w", err)

@@ -26,13 +26,14 @@ so it can be replayed on machines with a different home directory.`,
 		}
 
 		force, _ := c.Flags().GetBool("force")
+		ignores, _ := c.Flags().GetStringArray("ignore")
 
 		cfg, err := config.RequireHub()
 		if err != nil {
 			return err
 		}
 
-		entry, sessionName, err := actions.AddPath(cfg.Hub, name, rawPath, force)
+		entry, sessionName, err := actions.AddPath(cfg.Hub, name, rawPath, force, ignores...)
 		if err != nil {
 			return err
 		}
@@ -47,5 +48,6 @@ so it can be replayed on machines with a different home directory.`,
 
 func init() {
 	addCmd.Flags().Bool("force", false, "merge into the hub's existing folder if it already has files (this machine wins conflicts)")
+	addCmd.Flags().StringArray("ignore", nil, "extra path/glob to exclude from this sync (repeatable; e.g. --ignore .codex)")
 	rootCmd.AddCommand(addCmd)
 }
