@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 
+	"github.com/DigiBugCat/flok/internal/actions"
 	"github.com/DigiBugCat/flok/internal/config"
 	"github.com/DigiBugCat/flok/internal/hub"
 	"github.com/spf13/cobra"
@@ -21,8 +22,7 @@ var newCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		h := hub.New(cfg.Hub)
-		if err := h.CreateBundle(name); err != nil {
+		if err := actions.NewBundle(cfg.Hub, name); err != nil {
 			return err
 		}
 		fmt.Printf("created bundle: %s\n", name)

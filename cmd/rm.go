@@ -3,9 +3,9 @@ package cmd
 import (
 	"fmt"
 
+	"github.com/DigiBugCat/flok/internal/actions"
 	"github.com/DigiBugCat/flok/internal/config"
 	"github.com/DigiBugCat/flok/internal/hub"
-	"github.com/DigiBugCat/flok/internal/mutagen"
 	"github.com/DigiBugCat/flok/internal/paths"
 	"github.com/spf13/cobra"
 )
@@ -30,13 +30,7 @@ The local files on this machine are NOT deleted; only the sync is stopped.`,
 		if err != nil {
 			return err
 		}
-		h := hub.New(cfg.Hub)
-
-		sessionName := paths.SessionName(name, tildePath)
-		if err := mutagen.Terminate(sessionName); err != nil {
-			fmt.Printf("warning: terminating local session: %v\n", err)
-		}
-		if err := h.RemovePath(name, tildePath); err != nil {
+		if err := actions.RemovePath(cfg.Hub, name, tildePath); err != nil {
 			return err
 		}
 		fmt.Printf("removed %s from %s\n", tildePath, name)

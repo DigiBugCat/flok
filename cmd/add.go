@@ -2,13 +2,10 @@ package cmd
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 
+	"github.com/DigiBugCat/flok/internal/actions"
 	"github.com/DigiBugCat/flok/internal/config"
 	"github.com/DigiBugCat/flok/internal/hub"
-	"github.com/DigiBugCat/flok/internal/mutagen"
-	"github.com/DigiBugCat/flok/internal/paths"
 	"github.com/spf13/cobra"
 )
 
@@ -28,50 +25,18 @@ so it can be replayed on machines with a different home directory.`,
 			return err
 		}
 
-		expanded, err := paths.Expand(rawPath)
-		if err != nil {
-			return err
-		}
-		expanded, err = filepath.Abs(expanded)
-		if err != nil {
-			return err
-		}
-		info, err := os.Stat(expanded)
-		if err != nil {
-			return fmt.Errorf("local path: %w", err)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("only directory paths are supported (got %s)", expanded)
-		}
-		tildePath := paths.Contract(expanded)
-
 		cfg, err := config.RequireHub()
 		if err != nil {
 			return err
 		}
-		h := hub.New(cfg.Hub)
-		exists, err := h.BundleExists(name)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return fmt.Errorf("bundle %q does not exist on hub. run: flok new %s", name, name)
-		}
 
-		entry, err := h.AddPath(name, tildePath)
+		entry, sessionName, err := actions.AddPath(cfg.Hub, name, rawPath)
 		if err != nil {
 			return err
 		}
 
-		sessionName := paths.SessionName(name, tildePath)
 		hubEndpoint := fmt.Sprintf("%s:%s", cfg.Hub, hub.HubBundleDataPath(name, entry.ID))
-		if err := mutagen.Create(sessionName, expanded, hubEndpoint, nil); err != nil {
-			// Best-effort rollback so the hub doesn't accumulate orphaned records.
-			_ = h.RemovePath(name, tildePath)
-			return fmt.Errorf("starting mutagen session: %w", err)
-		}
-
-		fmt.Printf("added %s to %s\n", tildePath, name)
+		fmt.Printf("added %s to %s\n", entry.TildePath, name)
 		fmt.Printf("  session: %s\n", sessionName)
 		fmt.Printf("  hub:     %s\n", hubEndpoint)
 		return nil

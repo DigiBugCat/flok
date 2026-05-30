@@ -3,10 +3,9 @@ package cmd
 import (
 	"fmt"
 
+	"github.com/DigiBugCat/flok/internal/actions"
 	"github.com/DigiBugCat/flok/internal/config"
 	"github.com/DigiBugCat/flok/internal/hub"
-	"github.com/DigiBugCat/flok/internal/mutagen"
-	"github.com/DigiBugCat/flok/internal/paths"
 	"github.com/spf13/cobra"
 )
 
@@ -26,19 +25,12 @@ are untouched.`,
 		if err != nil {
 			return err
 		}
-		h := hub.New(cfg.Hub)
-		entries, err := h.ListPaths(name)
+		stopped, warnings, err := actions.DropBundle(cfg.Hub, name)
 		if err != nil {
 			return err
 		}
-		stopped := 0
-		for _, e := range entries {
-			sessionName := paths.SessionName(name, e.TildePath)
-			if err := mutagen.Terminate(sessionName); err != nil {
-				fmt.Printf("warning: %s: %v\n", sessionName, err)
-				continue
-			}
-			stopped++
+		for _, w := range warnings {
+			fmt.Printf("warning: %s\n", w)
 		}
 		fmt.Printf("dropped %s on this machine (%d session%s stopped)\n", name, stopped, plural(stopped))
 		return nil

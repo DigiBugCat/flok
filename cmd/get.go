@@ -2,12 +2,10 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 
+	"github.com/DigiBugCat/flok/internal/actions"
 	"github.com/DigiBugCat/flok/internal/config"
 	"github.com/DigiBugCat/flok/internal/hub"
-	"github.com/DigiBugCat/flok/internal/mutagen"
-	"github.com/DigiBugCat/flok/internal/paths"
 	"github.com/spf13/cobra"
 )
 
@@ -32,56 +30,25 @@ the hub to this machine.`,
 		if err != nil {
 			return err
 		}
-		h := hub.New(cfg.Hub)
 
-		exists, err := h.BundleExists(name)
+		results, err := actions.GetBundle(cfg.Hub, name, force)
+		// Print whatever succeeded before reporting any error, mirroring the
+		// previous incremental output.
+		for _, r := range results {
+			if r.Status == actions.SyncAlready {
+				fmt.Printf("  %s already synced (%s)\n", r.Tilde, r.Session)
+			} else {
+				fmt.Printf("  + %s  (%s)\n", r.Tilde, r.Session)
+			}
+		}
 		if err != nil {
 			return err
 		}
-		if !exists {
-			return fmt.Errorf("bundle %q does not exist on hub", name)
-		}
-
-		entries, err := h.ListPaths(name)
-		if err != nil {
-			return err
-		}
-		if len(entries) == 0 {
+		if len(results) == 0 {
 			fmt.Printf("bundle %q has no paths yet (empty bundle).\n", name)
 			return nil
 		}
-
-		for _, e := range entries {
-			local, err := paths.Expand(e.TildePath)
-			if err != nil {
-				return err
-			}
-			empty, err := paths.IsEmptyDir(local)
-			if err != nil {
-				return err
-			}
-			if !empty && !force {
-				return fmt.Errorf("local path %s exists and is non-empty; refuse to overlay (re-run with --force to override)", local)
-			}
-			if err := os.MkdirAll(local, 0o755); err != nil {
-				return err
-			}
-			sessionName := paths.SessionName(name, e.TildePath)
-			already, err := mutagen.Exists(sessionName)
-			if err != nil {
-				return err
-			}
-			if already {
-				fmt.Printf("  %s already synced (%s)\n", e.TildePath, sessionName)
-				continue
-			}
-			hubEndpoint := fmt.Sprintf("%s:%s", cfg.Hub, hub.HubBundleDataPath(name, e.ID))
-			if err := mutagen.Create(sessionName, local, hubEndpoint, nil); err != nil {
-				return fmt.Errorf("syncing %s: %w", e.TildePath, err)
-			}
-			fmt.Printf("  + %s  (%s)\n", e.TildePath, sessionName)
-		}
-		fmt.Printf("got bundle %s (%d path%s)\n", name, len(entries), plural(len(entries)))
+		fmt.Printf("got bundle %s (%d path%s)\n", name, len(results), plural(len(results)))
 		return nil
 	},
 }
