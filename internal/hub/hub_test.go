@@ -31,6 +31,22 @@ func TestShellQuoteEscapesSingleQuotes(t *testing.T) {
 	}
 }
 
+func TestValidatePathRejectsControlChars(t *testing.T) {
+	ok := []string{"~/Obsidian/Cassandra-Finance/.codex", "~/dev/foo", "/abs/path", "~/a b/c", "~"}
+	for _, p := range ok {
+		if err := ValidatePath(p); err != nil {
+			t.Errorf("ValidatePath(%q) = %v, want nil", p, err)
+		}
+	}
+	// Newline (heredoc-injection vector), tab (record delimiter), NUL, DEL.
+	bad := []string{"~/a\nFLOK_EOF\ntouch /tmp/pwned\nb", "~/a\tb", "~/a\x00b", "~/a\x7fb", "~/a\rb"}
+	for _, p := range bad {
+		if err := ValidatePath(p); err == nil {
+			t.Errorf("ValidatePath(%q) = nil, want error", p)
+		}
+	}
+}
+
 func TestRemoteShellPathQuotesUserPortion(t *testing.T) {
 	cases := map[string]string{
 		"~/dev/foo": `"$HOME"/'dev/foo'`,

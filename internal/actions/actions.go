@@ -124,6 +124,9 @@ func AddPath(addr, bundle, rawLocalPath string, force bool) (hub.PathEntry, stri
 		return hub.PathEntry{}, "", fmt.Errorf("only directory paths are supported (got %s)", expanded)
 	}
 	tildePath := paths.Contract(expanded)
+	if err := hub.ValidatePath(tildePath); err != nil {
+		return hub.PathEntry{}, "", err
+	}
 
 	h := hub.New(addr)
 	exists, err := h.BundleExists(bundle)

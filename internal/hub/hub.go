@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -32,10 +33,32 @@ func ValidateBundleName(name string) error {
 	return nil
 }
 
+// ValidatePath rejects tracked paths containing control characters (NUL,
+// newlines, tabs, other C0 / DEL). They have no legitimate use in a path here,
+// would corrupt the newline/tab-delimited hub records, and must never reach a
+// remote shell. This is the path-side counterpart to ValidateBundleName.
+func ValidatePath(p string) error {
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("path contains a control character; not supported")
+		}
+	}
+	return nil
+}
+
 // ssh runs a remote command and returns stdout. Stderr is included in the
 // returned error message on failure.
 func (h *Hub) ssh(remoteCmd string) (string, error) {
+	return h.sshInput(remoteCmd, nil)
+}
+
+// sshInput runs a remote command, optionally feeding stdin to it, and returns
+// stdout. Stderr is included in the returned error on failure. Streaming data
+// in via stdin lets callers keep untrusted content (e.g. a user-supplied path)
+// out of the remote command text entirely.
+func (h *Hub) sshInput(remoteCmd string, stdin io.Reader) (string, error) {
 	cmd := exec.Command("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", h.Addr, remoteCmd)
+	cmd.Stdin = stdin
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -183,20 +206,24 @@ func (h *Hub) AddPath(bundle, tildePath string) (PathEntry, error) {
 	if err := ValidateBundleName(bundle); err != nil {
 		return PathEntry{}, err
 	}
+	if err := ValidatePath(tildePath); err != nil {
+		return PathEntry{}, err
+	}
 	if !strings.HasPrefix(tildePath, "~/") && tildePath != "~" && !filepath.IsAbs(tildePath) {
 		return PathEntry{}, fmt.Errorf("path must be tilde-form (~/...) or absolute (/...): %s", tildePath)
 	}
 	id := paths.ID(tildePath)
 	// Mutagen creates a sync root but not its parents, so ensure the natural
-	// location exists. The tilde path is the one user-controlled string that
-	// reaches the remote shell, so it is single-quoted (remoteShellPath); the
-	// bundle name is validated and the id is hex. The heredoc keeps the stored
-	// path content unescaped.
+	// location exists. The mkdir target is single-quoted (remoteShellPath); the
+	// bundle name is validated and the id is hex. The path RECORD is written by
+	// streaming the path over stdin into `cat`, so the user-controlled path
+	// never appears in the remote command text (a heredoc body is NOT safe: a
+	// path line equal to the delimiter would terminate it and inject commands).
 	cmd := fmt.Sprintf(
-		`mkdir -p %s && mkdir -p ~/.flok/bundles/%s/paths && cat > ~/.flok/bundles/%s/paths/%s <<'FLOK_EOF'`+"\n%s\nFLOK_EOF",
-		remoteShellPath(tildePath), bundle, bundle, id, tildePath,
+		`mkdir -p %s && mkdir -p ~/.flok/bundles/%s/paths && cat > ~/.flok/bundles/%s/paths/%s`,
+		remoteShellPath(tildePath), bundle, bundle, id,
 	)
-	if _, err := h.ssh(cmd); err != nil {
+	if _, err := h.sshInput(cmd, strings.NewReader(tildePath)); err != nil {
 		return PathEntry{}, err
 	}
 	return PathEntry{ID: id, TildePath: tildePath}, nil

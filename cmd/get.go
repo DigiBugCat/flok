@@ -15,9 +15,9 @@ var getCmd = &cobra.Command{
 	Long: `get fetches the list of paths in a bundle from the hub and starts a
 Mutagen sync session for each on this machine.
 
-For each path: if it does not exist locally it is created. If it exists and is
-non-empty, get refuses (use --force to override). The initial sync flows from
-the hub to this machine.`,
+For each path: if it does not exist locally it is created and populated from the
+hub. If it exists and is non-empty, get refuses unless --force, which starts a
+two-way merge in which this machine wins conflicts.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(c *cobra.Command, args []string) error {
 		name := args[0]
@@ -61,6 +61,6 @@ func plural(n int) string {
 }
 
 func init() {
-	getCmd.Flags().Bool("force", false, "allow syncing onto non-empty local paths (hub wins on conflict)")
+	getCmd.Flags().Bool("force", false, "sync even if the local path is non-empty (two-way merge; this machine wins conflicts)")
 	rootCmd.AddCommand(getCmd)
 }

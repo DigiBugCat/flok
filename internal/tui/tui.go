@@ -942,11 +942,11 @@ func (m model) confirmCardView() string {
 		q = fmt.Sprintf("Remove %s from %s?", m.confirmPath.Tilde, m.confirmBundle)
 		detail = "Stops sync everywhere and deletes the hub record. Local files stay on disk."
 	case confirmForceSyncPath:
-		q = fmt.Sprintf("Overlay %s with the hub copy?", m.confirmPath.Tilde)
-		detail = "The local directory is non-empty; the hub wins on conflict."
+		q = fmt.Sprintf("Sync %s anyway? (local folder is not empty)", m.confirmPath.Tilde)
+		detail = "Starts a two-way sync; this machine's contents win conflicts."
 	case confirmForceSyncBundle:
-		q = fmt.Sprintf("Overlay non-empty paths in %s with the hub copy?", m.confirmBundle)
-		detail = "The hub wins on conflict."
+		q = fmt.Sprintf("Sync %s anyway? (some local folders are not empty)", m.confirmBundle)
+		detail = "Starts a two-way sync; this machine's contents win conflicts."
 	case confirmForceAddPath:
 		q = fmt.Sprintf("Hub already has %s with files — merge?", m.confirmAddRaw)
 		detail = "Starts a two-way sync into the existing folder; this machine wins conflicts."
