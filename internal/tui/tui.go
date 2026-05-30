@@ -1,14 +1,17 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/DigiBugCat/flok/internal/actions"
 	"github.com/DigiBugCat/flok/internal/config"
 	"github.com/DigiBugCat/flok/internal/hub"
 	"github.com/DigiBugCat/flok/internal/mutagen"
@@ -31,6 +34,44 @@ const (
 	stateNoHub
 )
 
+// uiMode is the interaction overlay layered on top of the data state. In
+// modeBrowse the bundle tree owns the keyboard; modeInput captures text for the
+// hub address / new bundle / add path flows; modeConfirm captures a y/n answer.
+type uiMode int
+
+const (
+	modeBrowse uiMode = iota
+	modeInput
+	modeConfirm
+)
+
+type inputKind int
+
+const (
+	inputHubAddr inputKind = iota
+	inputNewBundle
+	inputAddPath
+)
+
+type confirmKind int
+
+const (
+	confirmRemovePath confirmKind = iota
+	confirmForceSyncPath
+	confirmForceSyncBundle
+)
+
+// actKind selects which operation a contextual action key triggers on the row
+// under the cursor.
+type actKind int
+
+const (
+	actSync actKind = iota
+	actDrop
+	actAdd
+	actRemove
+)
+
 type bundleView struct {
 	Name  string
 	Paths []pathView
@@ -39,6 +80,7 @@ type bundleView struct {
 type pathView struct {
 	Tilde   string
 	Session string
+	ID      string
 	Synced  bool
 }
 
@@ -68,24 +110,44 @@ type model struct {
 	width    int
 	height   int
 
-	hubInput        textinput.Model
-	hubSubmitting   bool   // true while pinging the candidate hub
-	hubSetupErr     string // last failure message from hub setup
-	hubSetupAuth    bool   // last failure was an auth/key error
-	hubSetupAddr    string // address that triggered the last failure
+	mode      uiMode
+	input     textinput.Model
+	inputKind inputKind
+	inputCtx  string // bundle name for an in-progress add-path
+	inputErr  string // validation/submit error shown in the input card
+
+	// Hub-setup auth hint, only meaningful when inputKind == inputHubAddr.
+	hubSetupAuth bool
+	hubSetupAddr string
+
+	confirmKind   confirmKind
+	confirmBundle string
+	confirmPath   pathView
+
+	busy      bool   // an async action (or hub ping) is in flight
+	spinner   spinner.Model
+	status    string // last action outcome shown above the footer
+	statusErr bool
+
+	svc  actions.Service // mutating operations; injectable for tests
+	load func() tea.Msg  // tree loader; injectable for tests
 }
 
 func initialModel() model {
 	ti := textinput.New()
 	ti.Placeholder = "you@homemac"
 	ti.CharLimit = 128
-	ti.Width = 32
+	ti.Width = 40
 	ti.Prompt = "› "
-	ti.Focus()
+	sp := spinner.New()
+	sp.Style = spinnerStyle
 	return model{
 		state:    stateLoading,
 		expanded: map[string]bool{},
-		hubInput: ti,
+		input:    ti,
+		spinner:  sp,
+		svc:      actions.Real{},
+		load:     loadCmd,
 	}
 }
 
@@ -107,6 +169,18 @@ type hubSetFailedMsg struct {
 	err    error
 	isAuth bool
 	addr   string
+}
+
+// actionDoneMsg reports the outcome of an async mutating action.
+type actionDoneMsg struct {
+	summary string
+	err     error
+	refresh bool // reload the tree on success so sync markers update
+	// Retry context, set when err may be an ErrLocalNonEmpty so the handler can
+	// offer a force-overlay confirmation.
+	bundle  string
+	path    pathView
+	pathSet bool
 }
 
 // ---- Commands ----
@@ -148,6 +222,7 @@ func loadCmd() tea.Msg {
 			bv.Paths = append(bv.Paths, pathView{
 				Tilde:   e.TildePath,
 				Session: session,
+				ID:      e.ID,
 				Synced:  syncedSessions[session],
 			})
 		}
@@ -189,10 +264,114 @@ func looksLikeAuthError(err error) bool {
 	return false
 }
 
+// ---- Action command builders ----
+//
+// Each returns a tea.Cmd that runs a Service operation off the UI thread and
+// reports the result as an actionDoneMsg. They close over the current svc/addr
+// so the model stays a value type.
+
+func (m model) syncBundleCmd(bundle string, force bool) tea.Cmd {
+	svc, addr := m.svc, m.hubAddr
+	return func() tea.Msg {
+		results, err := svc.GetBundle(addr, bundle, force)
+		if err != nil {
+			return actionDoneMsg{err: err, bundle: bundle}
+		}
+		created, already := 0, 0
+		for _, r := range results {
+			if r.Status == actions.SyncAlready {
+				already++
+			} else {
+				created++
+			}
+		}
+		summary := fmt.Sprintf("synced %s: %d new, %d already here", bundle, created, already)
+		if len(results) == 0 {
+			summary = fmt.Sprintf("%s has no paths to sync", bundle)
+		}
+		return actionDoneMsg{summary: summary, refresh: true, bundle: bundle}
+	}
+}
+
+func (m model) syncPathCmd(bundle string, p pathView, force bool) tea.Cmd {
+	svc, addr := m.svc, m.hubAddr
+	return func() tea.Msg {
+		st, err := svc.SyncPath(addr, bundle, hub.PathEntry{ID: p.ID, TildePath: p.Tilde}, force)
+		if err != nil {
+			return actionDoneMsg{err: err, bundle: bundle, path: p, pathSet: true}
+		}
+		summary := fmt.Sprintf("synced %s", p.Tilde)
+		if st == actions.SyncAlready {
+			summary = fmt.Sprintf("%s already synced here", p.Tilde)
+		}
+		return actionDoneMsg{summary: summary, refresh: true, bundle: bundle}
+	}
+}
+
+func (m model) dropBundleCmd(bundle string) tea.Cmd {
+	svc, addr := m.svc, m.hubAddr
+	return func() tea.Msg {
+		stopped, _, err := svc.DropBundle(addr, bundle)
+		if err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{summary: fmt.Sprintf("dropped %s (%d session%s stopped)", bundle, stopped, plural(stopped)), refresh: true}
+	}
+}
+
+func (m model) dropPathCmd(bundle string, p pathView) tea.Cmd {
+	svc, addr := m.svc, m.hubAddr
+	return func() tea.Msg {
+		if err := svc.DropPath(addr, bundle, p.Tilde); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{summary: fmt.Sprintf("stopped syncing %s", p.Tilde), refresh: true}
+	}
+}
+
+func (m model) addPathCmd(bundle, rawPath string) tea.Cmd {
+	svc, addr := m.svc, m.hubAddr
+	return func() tea.Msg {
+		entry, _, err := svc.AddPath(addr, bundle, rawPath)
+		if err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{summary: fmt.Sprintf("added %s to %s", entry.TildePath, bundle), refresh: true}
+	}
+}
+
+func (m model) newBundleCmd(name string) tea.Cmd {
+	svc, addr := m.svc, m.hubAddr
+	return func() tea.Msg {
+		if err := svc.NewBundle(addr, name); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{summary: fmt.Sprintf("created bundle %s", name), refresh: true}
+	}
+}
+
+func (m model) removePathCmd(bundle string, p pathView) tea.Cmd {
+	svc, addr := m.svc, m.hubAddr
+	return func() tea.Msg {
+		if err := svc.RemovePath(addr, bundle, p.Tilde); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{summary: fmt.Sprintf("removed %s from %s", p.Tilde, bundle), refresh: true}
+	}
+}
+
+// runAction marks the model busy and batches the action with a spinner tick.
+func (m model) runAction(cmd tea.Cmd) (model, tea.Cmd) {
+	m.busy = true
+	m.status = ""
+	m.statusErr = false
+	return m, tea.Batch(cmd, m.spinner.Tick)
+}
+
 // ---- tea.Model ----
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(loadCmd, textinput.Blink)
+	return tea.Batch(m.load, textinput.Blink)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -200,6 +379,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		return m, nil
+
+	case spinner.TickMsg:
+		if m.busy {
+			var cmd tea.Cmd
+			m.spinner, cmd = m.spinner.Update(msg)
+			return m, cmd
+		}
 		return m, nil
 
 	case loadedMsg:
@@ -215,7 +402,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case noHubMsg:
 		m.state = stateNoHub
-		m.hubInput.Focus()
+		m.beginInput(inputHubAddr, "")
 		return m, textinput.Blink
 
 	case errMsg:
@@ -224,18 +411,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case hubSetDoneMsg:
-		m.hubSubmitting = false
-		m.hubSetupErr = ""
+		m.busy = false
+		m.inputErr = ""
+		m.mode = modeBrowse
 		m.state = stateLoading
-		return m, loadCmd
+		return m, m.load
 
 	case hubSetFailedMsg:
-		m.hubSubmitting = false
-		m.hubSetupErr = msg.err.Error()
+		m.busy = false
+		m.inputErr = msg.err.Error()
 		m.hubSetupAuth = msg.isAuth
 		m.hubSetupAddr = msg.addr
-		m.hubInput.Focus()
+		m.mode = modeInput
+		m.inputKind = inputHubAddr
+		m.input.Focus()
 		return m, textinput.Blink
+
+	case actionDoneMsg:
+		return m.handleActionDone(msg)
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -243,18 +436,100 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.state == stateNoHub {
-		return m.handleNoHubKey(msg)
+func (m model) handleActionDone(msg actionDoneMsg) (tea.Model, tea.Cmd) {
+	m.busy = false
+	if msg.err != nil {
+		var ne actions.ErrLocalNonEmpty
+		if errors.As(msg.err, &ne) && msg.bundle != "" {
+			// Offer a force-overlay confirmation rather than dead-ending.
+			m.mode = modeConfirm
+			m.confirmBundle = msg.bundle
+			if msg.pathSet {
+				m.confirmKind = confirmForceSyncPath
+				m.confirmPath = msg.path
+			} else {
+				m.confirmKind = confirmForceSyncBundle
+			}
+			m.status = ne.Error()
+			m.statusErr = true
+			return m, nil
+		}
+		m.status = msg.err.Error()
+		m.statusErr = true
+		return m, nil
 	}
+	m.status = msg.summary
+	m.statusErr = false
+	if msg.refresh {
+		m.state = stateLoading
+		return m, m.load
+	}
+	return m, nil
+}
+
+func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "ctrl+c" {
+		return m, tea.Quit
+	}
+	switch m.mode {
+	case modeInput:
+		return m.handleInputKey(msg)
+	case modeConfirm:
+		return m.handleConfirmKey(msg)
+	}
+	// modeBrowse
+	switch m.state {
+	case stateLoading:
+		if k := msg.String(); k == "q" || k == "esc" {
+			return m, tea.Quit
+		}
+		return m, nil
+	case stateError, stateLoaded:
+		return m.handleBrowseKey(msg)
+	default: // stateNoHub is always modeInput; this is a safety net.
+		if k := msg.String(); k == "q" || k == "esc" {
+			return m, tea.Quit
+		}
+		return m, nil
+	}
+}
+
+func (m model) handleBrowseKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.busy {
+		// An action is in flight; only allow quit so we don't stack operations.
+		if k := msg.String(); k == "q" || k == "esc" {
+			return m, tea.Quit
+		}
+		return m, nil
+	}
+
+	// Keys valid in both the error and loaded states.
 	switch msg.String() {
-	case "q", "esc", "ctrl+c":
+	case "q", "esc":
 		return m, tea.Quit
 	case "r":
 		if m.state != stateLoading {
+			m.status = ""
 			m.state = stateLoading
-			return m, loadCmd
+			return m, m.load
 		}
+		return m, nil
+	case "H":
+		m.beginInput(inputHubAddr, m.hubAddr)
+		return m, textinput.Blink
+	case "n":
+		if m.state == stateLoaded {
+			m.beginInput(inputNewBundle, "")
+			return m, textinput.Blink
+		}
+		return m, nil
+	}
+
+	// The remaining keys act on the tree; only meaningful when loaded with rows.
+	if m.state != stateLoaded || len(m.rows) == 0 {
+		return m, nil
+	}
+	switch msg.String() {
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -281,27 +556,137 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "C":
 		m.expanded = map[string]bool{}
 		m.rebuildRows()
+	case "s":
+		return m.actOnCursor(actSync)
+	case "d":
+		return m.actOnCursor(actDrop)
+	case "a":
+		return m.actOnCursor(actAdd)
+	case "x":
+		return m.actOnCursor(actRemove)
 	}
 	return m, nil
 }
 
-func (m model) handleNoHubKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "ctrl+c", "esc":
-		return m, tea.Quit
-	case "enter":
-		addr := strings.TrimSpace(m.hubInput.Value())
-		if addr == "" || m.hubSubmitting {
+// actOnCursor dispatches a contextual action against the row under the cursor.
+func (m model) actOnCursor(a actKind) (tea.Model, tea.Cmd) {
+	r := m.rows[m.cursor]
+	bundle := m.bundles[r.bundleIx]
+	switch a {
+	case actSync:
+		if r.kind == rowPath {
+			return m.runAction(m.syncPathCmd(bundle.Name, bundle.Paths[r.pathIx], false))
+		}
+		return m.runAction(m.syncBundleCmd(bundle.Name, false))
+	case actDrop:
+		if r.kind == rowPath {
+			return m.runAction(m.dropPathCmd(bundle.Name, bundle.Paths[r.pathIx]))
+		}
+		return m.runAction(m.dropBundleCmd(bundle.Name))
+	case actAdd:
+		m.beginInput(inputAddPath, "")
+		m.inputCtx = bundle.Name
+		return m, textinput.Blink
+	case actRemove:
+		if r.kind != rowPath {
+			m.status = "expand the bundle and select a path to remove it"
+			m.statusErr = true
 			return m, nil
 		}
-		m.hubSubmitting = true
-		m.hubSetupErr = ""
-		m.hubSetupAuth = false
-		return m, pingHubCmd(addr)
+		m.mode = modeConfirm
+		m.confirmKind = confirmRemovePath
+		m.confirmBundle = bundle.Name
+		m.confirmPath = bundle.Paths[r.pathIx]
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.busy {
+		return m, nil // submission in flight
+	}
+	switch msg.String() {
+	case "esc":
+		if m.inputKind == inputHubAddr && m.state == stateNoHub {
+			return m, tea.Quit // no browser to return to yet
+		}
+		m.mode = modeBrowse
+		m.inputErr = ""
+		return m, nil
+	case "enter":
+		return m.submitInput()
 	}
 	var cmd tea.Cmd
-	m.hubInput, cmd = m.hubInput.Update(msg)
+	m.input, cmd = m.input.Update(msg)
 	return m, cmd
+}
+
+func (m model) submitInput() (tea.Model, tea.Cmd) {
+	val := strings.TrimSpace(m.input.Value())
+	if val == "" {
+		return m, nil
+	}
+	switch m.inputKind {
+	case inputHubAddr:
+		// Stay in input mode while the ping runs; success switches to browse.
+		m.inputErr = ""
+		m.hubSetupAuth = false
+		return m.runAction(pingHubCmd(val))
+	case inputNewBundle:
+		if err := hub.ValidateBundleName(val); err != nil {
+			m.inputErr = err.Error()
+			return m, nil
+		}
+		m.mode = modeBrowse
+		return m.runAction(m.newBundleCmd(val))
+	case inputAddPath:
+		m.mode = modeBrowse
+		return m.runAction(m.addPathCmd(m.inputCtx, val))
+	}
+	return m, nil
+}
+
+func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "y", "Y", "enter":
+		m.mode = modeBrowse
+		switch m.confirmKind {
+		case confirmRemovePath:
+			return m.runAction(m.removePathCmd(m.confirmBundle, m.confirmPath))
+		case confirmForceSyncPath:
+			return m.runAction(m.syncPathCmd(m.confirmBundle, m.confirmPath, true))
+		case confirmForceSyncBundle:
+			return m.runAction(m.syncBundleCmd(m.confirmBundle, true))
+		}
+	case "n", "N", "esc":
+		m.mode = modeBrowse
+		m.status = "cancelled"
+		m.statusErr = false
+		return m, nil
+	}
+	return m, nil
+}
+
+// beginInput switches into text-input mode for the given kind, seeding and
+// focusing the shared input field.
+func (m *model) beginInput(kind inputKind, prefill string) {
+	m.mode = modeInput
+	m.inputKind = kind
+	m.inputErr = ""
+	m.hubSetupAuth = false
+	m.inputCtx = ""
+	switch kind {
+	case inputHubAddr:
+		m.input.Placeholder = "you@homemac"
+	case inputNewBundle:
+		m.input.Placeholder = "bundle-name"
+	case inputAddPath:
+		m.input.Placeholder = "~/path/to/dir"
+	}
+	m.input.SetValue(prefill)
+	m.input.CursorEnd()
+	m.input.Focus()
 }
 
 // expandCursor expands (open=true) or collapses (open=false) the bundle at the cursor.
@@ -388,10 +773,12 @@ var (
 	syncedLabel   = lipgloss.NewStyle().Foreground(lipgloss.Color("#34D399")).Render("synced")
 	unsyncedLabel = lipgloss.NewStyle().Foreground(lipgloss.Color("#9CA3AF")).Render("not here")
 
-	mutedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#6B7280")).Italic(true)
-	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#F87171")).Bold(true)
-	helpStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#6B7280"))
-	keyStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true)
+	mutedStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#6B7280")).Italic(true)
+	errStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("#F87171")).Bold(true)
+	successStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#34D399")).Bold(true)
+	helpStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("#6B7280"))
+	keyStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true)
+	spinnerStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA"))
 
 	cardStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
@@ -407,51 +794,45 @@ func (m model) View() string {
 	b.WriteString("\n\n")
 	b.WriteString(m.bodyView())
 	b.WriteString("\n\n")
+	if s := m.statusView(); s != "" {
+		b.WriteString(s)
+		b.WriteString("\n\n")
+	}
 	b.WriteString(m.footerView())
 	return b.String()
 }
 
 func (m model) headerView() string {
 	title := titleStyle.Render("flok")
-	right := ""
-	switch m.state {
-	case stateLoading:
-		right = hubLabelStyle.Render("loading…")
-	case stateNoHub:
-		right = errStyle.Render("no hub configured")
-	case stateError:
-		right = errStyle.Render("error")
-	case stateLoaded:
-		right = hubLabelStyle.Render("hub ") + hubStyle.Render(hub.DisplayName(m.hubAddr, m.hubName))
+	var right string
+	if m.busy {
+		right = m.spinner.View() + " " + hubLabelStyle.Render("working…")
+	} else {
+		switch m.state {
+		case stateLoading:
+			right = hubLabelStyle.Render("loading…")
+		case stateNoHub:
+			right = errStyle.Render("no hub configured")
+		case stateError:
+			right = errStyle.Render("error")
+		case stateLoaded:
+			right = hubLabelStyle.Render("hub ") + hubStyle.Render(hub.DisplayName(m.hubAddr, m.hubName))
+		}
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Center, title, "  ", right)
 }
 
 func (m model) bodyView() string {
+	if m.mode == modeInput {
+		return m.inputCardView()
+	}
+	if m.mode == modeConfirm {
+		return m.confirmCardView()
+	}
+
 	switch m.state {
 	case stateLoading:
 		return mutedStyle.Render("loading bundles from hub…")
-	case stateNoHub:
-		lines := []string{
-			"Configure a hub to get started.",
-			"",
-			helpStyle.Render("SSH-reachable host that will hold canonical bundle copies."),
-			"",
-			m.hubInput.View(),
-		}
-		if m.hubSubmitting {
-			lines = append(lines, "", mutedStyle.Render("connecting to "+m.hubInput.Value()+"…"))
-		} else if m.hubSetupErr != "" {
-			lines = append(lines, "", errStyle.Render("✗ ")+m.hubSetupErr)
-			if m.hubSetupAuth && m.hubSetupAddr != "" {
-				lines = append(lines,
-					"",
-					helpStyle.Render("Set up key auth from a terminal, then retry:"),
-					"  "+keyStyle.Render("ssh-copy-id "+m.hubSetupAddr),
-				)
-			}
-		}
-		return cardStyle.Render(strings.Join(lines, "\n"))
 	case stateError:
 		return cardStyle.
 			BorderForeground(lipgloss.Color("#F87171")).
@@ -460,7 +841,7 @@ func (m model) bodyView() string {
 
 	if len(m.bundles) == 0 {
 		msg := mutedStyle.Render("No bundles on the hub yet.") + "\n\n" +
-			helpStyle.Render("Create one: ") + keyStyle.Render("flok new <name>")
+			helpStyle.Render("Press ") + keyStyle.Render("n") + helpStyle.Render(" to create one.")
 		return cardStyle.Render(msg)
 	}
 
@@ -484,12 +865,84 @@ func (m model) bodyView() string {
 	return sb.String()
 }
 
+func (m model) inputCardView() string {
+	var title, help string
+	switch m.inputKind {
+	case inputHubAddr:
+		title = "Configure a hub"
+		help = "SSH-reachable host that will hold canonical bundle copies."
+	case inputNewBundle:
+		title = "New bundle"
+		help = "Name: letters, digits, _ . - (max 64 chars)."
+	case inputAddPath:
+		title = "Add path to " + m.inputCtx
+		help = "Local directory to sync (tilde-form ~/… or absolute)."
+	}
+	lines := []string{
+		title,
+		"",
+		helpStyle.Render(help),
+		"",
+		m.input.View(),
+	}
+	if m.busy {
+		lines = append(lines, "", mutedStyle.Render("connecting to "+m.input.Value()+"…"))
+	} else if m.inputErr != "" {
+		lines = append(lines, "", errStyle.Render("✗ ")+m.inputErr)
+		if m.inputKind == inputHubAddr && m.hubSetupAuth && m.hubSetupAddr != "" {
+			lines = append(lines,
+				"",
+				helpStyle.Render("Set up key auth from a terminal, then retry:"),
+				"  "+keyStyle.Render("ssh-copy-id "+m.hubSetupAddr),
+			)
+		}
+	}
+	return cardStyle.Render(strings.Join(lines, "\n"))
+}
+
+func (m model) confirmCardView() string {
+	var q, detail string
+	switch m.confirmKind {
+	case confirmRemovePath:
+		q = fmt.Sprintf("Remove %s from %s?", m.confirmPath.Tilde, m.confirmBundle)
+		detail = "Stops sync everywhere and deletes the hub record. Local files stay on disk."
+	case confirmForceSyncPath:
+		q = fmt.Sprintf("Overlay %s with the hub copy?", m.confirmPath.Tilde)
+		detail = "The local directory is non-empty; the hub wins on conflict."
+	case confirmForceSyncBundle:
+		q = fmt.Sprintf("Overlay non-empty paths in %s with the hub copy?", m.confirmBundle)
+		detail = "The hub wins on conflict."
+	}
+	lines := []string{
+		q,
+		helpStyle.Render(detail),
+		"",
+		keyStyle.Render("y") + helpStyle.Render(" yes") + "   " + keyStyle.Render("n") + helpStyle.Render(" no"),
+	}
+	return cardStyle.
+		BorderForeground(lipgloss.Color("#F87171")).
+		Render(strings.Join(lines, "\n"))
+}
+
+func (m model) statusView() string {
+	if m.status == "" {
+		return ""
+	}
+	if m.statusErr {
+		return errStyle.Render("✗ ") + m.status
+	}
+	return successStyle.Render("✓ ") + m.status
+}
+
 // visibleWindow returns the [start, end) row indices to render, keeping the
-// cursor in view and leaving room for the header and footer chrome.
+// cursor in view and leaving room for the header, status line, and footer.
 func (m model) visibleWindow() (int, int) {
-	// chrome: 1 title + 1 blank + 1 separator + 1 hints + 1 blank ≈ 5 lines,
-	// plus a one-line "↑/↓ N more" indicator on either side.
-	const chrome = 7
+	// header(1)+blank(1)+blank(1)+footer(separator+2 hint lines = 3) plus the two
+	// "↑/↓ N more" indicators ≈ 8; the status line adds two more when present.
+	chrome := 8
+	if m.status != "" {
+		chrome += 2
+	}
 	avail := m.height - chrome
 	if avail <= 0 || m.height == 0 {
 		// Height not known yet; render everything and let the terminal scroll.
@@ -565,30 +1018,32 @@ func (m model) renderRow(r row, selected bool) string {
 	return ""
 }
 
-func (m model) footerView() string {
-	var hints []struct{ key, desc string }
-	switch m.state {
-	case stateNoHub:
-		hints = []struct{ key, desc string }{
-			{"⏎", "connect"},
-			{"esc", "quit"},
-		}
-	default:
-		hints = []struct{ key, desc string }{
-			{"↑↓", "move"},
-			{"⏎", "expand"},
-			{"tab", "toggle"},
-			{"E/C", "expand/collapse all"},
-			{"r", "refresh"},
-			{"q", "quit"},
-		}
-	}
-	parts := make([]string, 0, len(hints))
-	for _, h := range hints {
+type hint struct{ key, desc string }
+
+func renderHints(hs []hint) string {
+	parts := make([]string, 0, len(hs))
+	for _, h := range hs {
 		parts = append(parts, keyStyle.Render(h.key)+" "+helpStyle.Render(h.desc))
 	}
-	return helpStyle.Render(strings.Repeat("─", min(60, max(20, m.width)))) + "\n" +
-		strings.Join(parts, helpStyle.Render(" · "))
+	return strings.Join(parts, helpStyle.Render(" · "))
+}
+
+func (m model) footerView() string {
+	sep := helpStyle.Render(strings.Repeat("─", min(60, max(20, m.width))))
+	switch {
+	case m.mode == modeInput:
+		return sep + "\n" + renderHints([]hint{{"⏎", "submit"}, {"esc", "cancel"}})
+	case m.mode == modeConfirm:
+		return sep + "\n" + renderHints([]hint{{"y", "yes"}, {"n", "no"}})
+	case m.state == stateError:
+		return sep + "\n" + renderHints([]hint{{"H", "set hub"}, {"r", "retry"}, {"q", "quit"}})
+	case m.state == stateLoaded:
+		nav := renderHints([]hint{{"↑↓", "move"}, {"⏎", "expand"}, {"tab", "toggle"}, {"r", "refresh"}, {"q", "quit"}})
+		act := renderHints([]hint{{"s", "sync"}, {"d", "drop"}, {"a", "add"}, {"x", "rm"}, {"n", "new"}, {"H", "hub"}})
+		return sep + "\n" + nav + "\n" + act
+	default:
+		return sep + "\n" + renderHints([]hint{{"q", "quit"}})
+	}
 }
 
 func plural(n int) string {
