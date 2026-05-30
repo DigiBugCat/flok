@@ -5,6 +5,9 @@ A thin wrapper around [Mutagen](https://mutagen.io/) for keeping named
 **hub** host. Each path lives at the **same natural location on every machine,
 the hub included** — flok mirrors it, it does not stash a private copy.
 
+Run `flok` with no arguments to browse and manage everything interactively;
+every action also has a plain subcommand for scripting.
+
 ## Model
 
 - **Hub** — one always-on machine, configured once with `flok hub set`. It holds
@@ -54,14 +57,38 @@ flok drop foo                 # stop syncing 'foo' on this machine (files stay)
 flok rm foo ~/old-path        # remove path from bundle (stops sync everywhere)
 ```
 
+## Interactive browser
+
+Running `flok` with no arguments opens a terminal UI (built with
+[Bubble Tea](https://github.com/charmbracelet/bubbletea)) that lists your
+bundles, shows which paths are synced on this machine (`●` synced / `○` not
+here), and lets you act on the selected row without dropping to the shell:
+
+| Key | Action |
+|---|---|
+| `↑`/`↓`, `j`/`k` | move |
+| `⏎` / `tab` | expand / collapse a bundle |
+| `s` | sync (pull) the selected bundle or path onto this machine |
+| `d` | drop (stop syncing) the selected bundle or path |
+| `a` | add a local path to the selected bundle |
+| `x` | remove the selected path from the bundle (asks first) |
+| `n` | create a new bundle |
+| `H` | set / change the hub |
+| `r` | refresh |
+| `q` | quit |
+
+If no hub is configured yet, it prompts for one inline. Destructive and
+merge-into-existing actions ask for confirmation.
+
 ## Commands
 
 | Command | Purpose |
 |---|---|
+| `flok` | Launch the interactive browser (the default with no arguments). |
 | `flok hub set <user@host>` | Configure the hub. Verifies SSH connectivity. |
 | `flok hub show` | Print the configured hub. |
 | `flok new <name>` | Create an empty bundle on the hub. |
-| `flok add <name> <path>` | Add a local path to the bundle and start syncing. Refuses to merge into a non-empty folder already on the hub unless `--force`. |
+| `flok add <name> <path>` | Add a local path to the bundle and start syncing. Refuses to merge into a non-empty folder already on the hub unless `--force`. Use `--ignore <glob>` (repeatable) to exclude subpaths, e.g. a credential file. |
 | `flok rm <name> <path>` | Remove a path from the bundle (stops sync everywhere). |
 | `flok get <name>` | Bring a bundle to this machine; refuses non-empty targets unless `--force`. |
 | `flok drop <name>` | Stop syncing a bundle on this machine. Files stay; hub untouched. |
