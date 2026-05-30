@@ -4,7 +4,7 @@ import "testing"
 
 func TestRemoteSyncPath(t *testing.T) {
 	cases := map[string]string{
-		"~/Obsidian/Cassandra-Finance/.codex": "Obsidian/Cassandra-Finance/.codex",
+		"~/Obsidian/vault/.codex": "Obsidian/vault/.codex",
 		"~/dev/foo":                           "dev/foo",
 		"~":                                   ".",
 		"/etc/hosts":                          "/etc/hosts",
@@ -32,7 +32,7 @@ func TestShellQuoteEscapesSingleQuotes(t *testing.T) {
 }
 
 func TestValidatePathRejectsControlChars(t *testing.T) {
-	ok := []string{"~/Obsidian/Cassandra-Finance/.codex", "~/dev/foo", "/abs/path", "~/a b/c", "~"}
+	ok := []string{"~/Obsidian/vault/.codex", "~/dev/foo", "/abs/path", "~/a b/c", "~"}
 	for _, p := range ok {
 		if err := ValidatePath(p); err != nil {
 			t.Errorf("ValidatePath(%q) = %v, want nil", p, err)

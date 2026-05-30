@@ -96,7 +96,7 @@ laptop A ─────┐                       ┌───── laptop B
 ## Caveats
 
 - **Same username helps.** Tilde paths are expanded per-machine. If usernames
-  differ (`andrew` vs `andrew.sulistio`), absolute paths under `$HOME` differ —
+  differ (`alice` vs `alice.work`), absolute paths under `$HOME` differ —
   Claude/Codex per-project encoded directories (which bake the absolute path
   into their name) won't line up. Outside the home directory this is a non-issue.
 - **First-add wins.** When you `flok add` a path whose natural location on the
