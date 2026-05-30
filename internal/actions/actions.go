@@ -43,12 +43,22 @@ func (e ErrLocalNonEmpty) Error() string {
 	return fmt.Sprintf("local path %s exists and is non-empty; refuse to overlay (use force to override)", e.Local)
 }
 
+// ErrHubNonEmpty is returned by AddPath when the path's natural location on the
+// hub already exists and is non-empty and force is false. Adding starts a
+// two-way sync that merges the local folder into it (this machine wins
+// conflicts), so the caller should confirm before proceeding.
+type ErrHubNonEmpty struct{ Path string }
+
+func (e ErrHubNonEmpty) Error() string {
+	return fmt.Sprintf("hub already has %s with files; adding merges this machine into it (this machine wins conflicts) — use force to proceed", e.Path)
+}
+
 // Service is the set of mutating operations the CLI and TUI share. The TUI
 // depends on this interface so tests can inject a fake; the production value is
 // Real, which delegates to the package-level functions.
 type Service interface {
 	NewBundle(addr, name string) error
-	AddPath(addr, bundle, rawLocalPath string) (hub.PathEntry, string, error)
+	AddPath(addr, bundle, rawLocalPath string, force bool) (hub.PathEntry, string, error)
 	RemovePath(addr, bundle, tildePath string) (warn string, err error)
 	GetBundle(addr, bundle string, force bool) ([]SyncResult, error)
 	SyncPath(addr, bundle string, e hub.PathEntry, force bool) (SyncStatus, error)
@@ -60,8 +70,8 @@ type Service interface {
 type Real struct{}
 
 func (Real) NewBundle(addr, name string) error { return NewBundle(addr, name) }
-func (Real) AddPath(addr, bundle, rawLocalPath string) (hub.PathEntry, string, error) {
-	return AddPath(addr, bundle, rawLocalPath)
+func (Real) AddPath(addr, bundle, rawLocalPath string, force bool) (hub.PathEntry, string, error) {
+	return AddPath(addr, bundle, rawLocalPath, force)
 }
 func (Real) RemovePath(addr, bundle, tildePath string) (string, error) {
 	return RemovePath(addr, bundle, tildePath)
@@ -88,10 +98,12 @@ func NewBundle(addr, name string) error {
 }
 
 // AddPath registers a local directory with a bundle on the hub and starts a
-// Mutagen sync session for it. On a mutagen failure it rolls back the hub-side
-// record so the hub does not accumulate orphaned entries. Returns the created
-// entry and its session name.
-func AddPath(addr, bundle, rawLocalPath string) (hub.PathEntry, string, error) {
+// Mutagen sync session for it. In mirror mode the hub keeps the data at the
+// path's natural location; if that location already holds files and force is
+// false, AddPath returns ErrHubNonEmpty rather than silently merging into it.
+// On a mutagen failure it rolls back the hub-side record so the hub does not
+// accumulate orphaned entries. Returns the created entry and its session name.
+func AddPath(addr, bundle, rawLocalPath string, force bool) (hub.PathEntry, string, error) {
 	if err := hub.ValidateBundleName(bundle); err != nil {
 		return hub.PathEntry{}, "", err
 	}
@@ -122,13 +134,25 @@ func AddPath(addr, bundle, rawLocalPath string) (hub.PathEntry, string, error) {
 		return hub.PathEntry{}, "", fmt.Errorf("bundle %q does not exist on hub. run: flok new %s", bundle, bundle)
 	}
 
+	// Guard against silently merging into existing hub data (symmetric with the
+	// non-empty-local refusal in SyncPath/get).
+	if !force {
+		nonEmpty, err := h.RemoteDirNonEmpty(tildePath)
+		if err != nil {
+			return hub.PathEntry{}, "", err
+		}
+		if nonEmpty {
+			return hub.PathEntry{}, "", ErrHubNonEmpty{Path: tildePath}
+		}
+	}
+
 	entry, err := h.AddPath(bundle, tildePath)
 	if err != nil {
 		return hub.PathEntry{}, "", err
 	}
 
 	sessionName := paths.SessionName(bundle, tildePath)
-	hubEndpoint := fmt.Sprintf("%s:%s", addr, hub.HubBundleDataPath(bundle, entry.ID))
+	hubEndpoint := fmt.Sprintf("%s:%s", addr, hub.RemoteSyncPath(tildePath))
 	if err := mutagen.Create(sessionName, expanded, hubEndpoint, nil); err != nil {
 		// Best-effort rollback so the hub doesn't accumulate orphaned records.
 		_ = h.RemovePath(bundle, tildePath)
@@ -213,7 +237,7 @@ func SyncPath(addr, bundle string, e hub.PathEntry, force bool) (SyncStatus, err
 	if already {
 		return SyncAlready, nil
 	}
-	hubEndpoint := fmt.Sprintf("%s:%s", addr, hub.HubBundleDataPath(bundle, e.ID))
+	hubEndpoint := fmt.Sprintf("%s:%s", addr, hub.RemoteSyncPath(e.TildePath))
 	if err := mutagen.Create(sessionName, local, hubEndpoint, nil); err != nil {
 		return SyncCreated, fmt.Errorf("syncing %s: %w", e.TildePath, err)
 	}

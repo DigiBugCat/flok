@@ -25,17 +25,19 @@ so it can be replayed on machines with a different home directory.`,
 			return err
 		}
 
+		force, _ := c.Flags().GetBool("force")
+
 		cfg, err := config.RequireHub()
 		if err != nil {
 			return err
 		}
 
-		entry, sessionName, err := actions.AddPath(cfg.Hub, name, rawPath)
+		entry, sessionName, err := actions.AddPath(cfg.Hub, name, rawPath, force)
 		if err != nil {
 			return err
 		}
 
-		hubEndpoint := fmt.Sprintf("%s:%s", cfg.Hub, hub.HubBundleDataPath(name, entry.ID))
+		hubEndpoint := fmt.Sprintf("%s:%s", cfg.Hub, hub.RemoteSyncPath(entry.TildePath))
 		fmt.Printf("added %s to %s\n", entry.TildePath, name)
 		fmt.Printf("  session: %s\n", sessionName)
 		fmt.Printf("  hub:     %s\n", hubEndpoint)
@@ -43,4 +45,7 @@ so it can be replayed on machines with a different home directory.`,
 	},
 }
 
-func init() { rootCmd.AddCommand(addCmd) }
+func init() {
+	addCmd.Flags().Bool("force", false, "merge into the hub's existing folder if it already has files (this machine wins conflicts)")
+	rootCmd.AddCommand(addCmd)
+}

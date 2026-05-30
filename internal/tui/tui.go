@@ -59,6 +59,7 @@ const (
 	confirmRemovePath confirmKind = iota
 	confirmForceSyncPath
 	confirmForceSyncBundle
+	confirmForceAddPath
 )
 
 // actKind selects which operation a contextual action key triggers on the row
@@ -123,6 +124,7 @@ type model struct {
 	confirmKind   confirmKind
 	confirmBundle string
 	confirmPath   pathView
+	confirmAddRaw string // raw path to retry for confirmForceAddPath
 
 	busy      bool   // an async action (or hub ping) is in flight
 	spinner   spinner.Model
@@ -176,11 +178,12 @@ type actionDoneMsg struct {
 	summary string
 	err     error
 	refresh bool // reload the tree on success so sync markers update
-	// Retry context, set when err may be an ErrLocalNonEmpty so the handler can
-	// offer a force-overlay confirmation.
+	// Retry context, set when err may be an ErrLocalNonEmpty / ErrHubNonEmpty so
+	// the handler can offer a force confirmation.
 	bundle  string
 	path    pathView
 	pathSet bool
+	addRaw  string // raw path of a failed add, for an ErrHubNonEmpty retry
 }
 
 // ---- Commands ----
@@ -329,12 +332,12 @@ func (m model) dropPathCmd(bundle string, p pathView) tea.Cmd {
 	}
 }
 
-func (m model) addPathCmd(bundle, rawPath string) tea.Cmd {
+func (m model) addPathCmd(bundle, rawPath string, force bool) tea.Cmd {
 	svc, addr := m.svc, m.hubAddr
 	return func() tea.Msg {
-		entry, _, err := svc.AddPath(addr, bundle, rawPath)
+		entry, _, err := svc.AddPath(addr, bundle, rawPath, force)
 		if err != nil {
-			return actionDoneMsg{err: err}
+			return actionDoneMsg{err: err, bundle: bundle, addRaw: rawPath}
 		}
 		return actionDoneMsg{summary: fmt.Sprintf("added %s to %s", entry.TildePath, bundle), refresh: true}
 	}
@@ -451,6 +454,17 @@ func (m model) handleActionDone(msg actionDoneMsg) (tea.Model, tea.Cmd) {
 				m.confirmKind = confirmForceSyncBundle
 			}
 			m.status = ne.Error()
+			m.statusErr = true
+			return m, nil
+		}
+		var hne actions.ErrHubNonEmpty
+		if errors.As(msg.err, &hne) && msg.bundle != "" && msg.addRaw != "" {
+			// Adding onto an existing non-empty hub folder: confirm the merge.
+			m.mode = modeConfirm
+			m.confirmKind = confirmForceAddPath
+			m.confirmBundle = msg.bundle
+			m.confirmAddRaw = msg.addRaw
+			m.status = hne.Error()
 			m.statusErr = true
 			return m, nil
 		}
@@ -642,7 +656,7 @@ func (m model) submitInput() (tea.Model, tea.Cmd) {
 		return m.runAction(m.newBundleCmd(val))
 	case inputAddPath:
 		m.mode = modeBrowse
-		return m.runAction(m.addPathCmd(m.inputCtx, val))
+		return m.runAction(m.addPathCmd(m.inputCtx, val, false))
 	}
 	return m, nil
 }
@@ -658,6 +672,8 @@ func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.runAction(m.syncPathCmd(m.confirmBundle, m.confirmPath, true))
 		case confirmForceSyncBundle:
 			return m.runAction(m.syncBundleCmd(m.confirmBundle, true))
+		case confirmForceAddPath:
+			return m.runAction(m.addPathCmd(m.confirmBundle, m.confirmAddRaw, true))
 		}
 	case "n", "N", "esc":
 		m.mode = modeBrowse
@@ -931,6 +947,9 @@ func (m model) confirmCardView() string {
 	case confirmForceSyncBundle:
 		q = fmt.Sprintf("Overlay non-empty paths in %s with the hub copy?", m.confirmBundle)
 		detail = "The hub wins on conflict."
+	case confirmForceAddPath:
+		q = fmt.Sprintf("Hub already has %s with files — merge?", m.confirmAddRaw)
+		detail = "Starts a two-way sync into the existing folder; this machine wins conflicts."
 	}
 	lines := []string{
 		q,

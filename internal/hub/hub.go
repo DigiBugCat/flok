@@ -94,6 +94,8 @@ func (h *Hub) BundleExists(name string) (bool, error) {
 }
 
 // CreateBundle creates the directory tree for a new bundle. Fails if it exists.
+// Only flok's own metadata lives under ~/.flok; the synced data for each path
+// lives at the path's natural location on the hub (see RemoteSyncPath).
 func (h *Hub) CreateBundle(name string) error {
 	if err := ValidateBundleName(name); err != nil {
 		return err
@@ -105,7 +107,7 @@ func (h *Hub) CreateBundle(name string) error {
 	if exists {
 		return fmt.Errorf("bundle %q already exists on hub", name)
 	}
-	_, err = h.ssh(fmt.Sprintf(`mkdir -p ~/.flok/bundles/%s/data ~/.flok/bundles/%s/paths`, name, name))
+	_, err = h.ssh(fmt.Sprintf(`mkdir -p ~/.flok/bundles/%s/paths`, name))
 	return err
 }
 
@@ -172,9 +174,11 @@ func (h *Hub) ListPaths(bundle string) ([]PathEntry, error) {
 	return entries, nil
 }
 
-// AddPath registers a path with the bundle on the hub. It creates the data
-// directory and writes the path-name file. The actual sync is started by the
-// caller via Mutagen.
+// AddPath registers a path with the bundle on the hub and ensures its natural
+// location exists there. In mirror mode the synced data lives at that natural
+// location (the same tilde path resolved against the hub's home), not in a
+// flok-private store, so every machine — the hub included — holds the path at
+// the same place. The actual sync is started by the caller via Mutagen.
 func (h *Hub) AddPath(bundle, tildePath string) (PathEntry, error) {
 	if err := ValidateBundleName(bundle); err != nil {
 		return PathEntry{}, err
@@ -183,11 +187,14 @@ func (h *Hub) AddPath(bundle, tildePath string) (PathEntry, error) {
 		return PathEntry{}, fmt.Errorf("path must be tilde-form (~/...) or absolute (/...): %s", tildePath)
 	}
 	id := paths.ID(tildePath)
-	// Heredoc avoids shell-escaping the path content. We still trust the bundle
-	// name (validated) and the id (hex only).
+	// Mutagen creates a sync root but not its parents, so ensure the natural
+	// location exists. The tilde path is the one user-controlled string that
+	// reaches the remote shell, so it is single-quoted (remoteShellPath); the
+	// bundle name is validated and the id is hex. The heredoc keeps the stored
+	// path content unescaped.
 	cmd := fmt.Sprintf(
-		`mkdir -p ~/.flok/bundles/%s/data/%s ~/.flok/bundles/%s/paths && cat > ~/.flok/bundles/%s/paths/%s <<'FLOK_EOF'`+"\n%s\nFLOK_EOF",
-		bundle, id, bundle, bundle, id, tildePath,
+		`mkdir -p %s && mkdir -p ~/.flok/bundles/%s/paths && cat > ~/.flok/bundles/%s/paths/%s <<'FLOK_EOF'`+"\n%s\nFLOK_EOF",
+		remoteShellPath(tildePath), bundle, bundle, id, tildePath,
 	)
 	if _, err := h.ssh(cmd); err != nil {
 		return PathEntry{}, err
@@ -195,24 +202,59 @@ func (h *Hub) AddPath(bundle, tildePath string) (PathEntry, error) {
 	return PathEntry{ID: id, TildePath: tildePath}, nil
 }
 
-// RemovePath deletes the data directory and path record for a tracked path.
-// The actual sync session must be torn down separately via Mutagen.
+// RemovePath deletes the flok path record for a tracked path. The synced data
+// lives at the path's natural location — the user's real folder on the hub — so
+// it is deliberately NOT deleted; only the record is removed. The sync session
+// must be torn down separately via Mutagen.
 func (h *Hub) RemovePath(bundle, tildePath string) error {
 	if err := ValidateBundleName(bundle); err != nil {
 		return err
 	}
 	id := paths.ID(tildePath)
-	cmd := fmt.Sprintf(
-		`rm -rf ~/.flok/bundles/%s/data/%s && rm -f ~/.flok/bundles/%s/paths/%s`,
-		bundle, id, bundle, id,
-	)
-	_, err := h.ssh(cmd)
+	_, err := h.ssh(fmt.Sprintf(`rm -f ~/.flok/bundles/%s/paths/%s`, bundle, id))
 	return err
 }
 
-// HubBundleDataPath returns the path relative to the hub user's home, suitable
-// for use as a Mutagen SSH endpoint suffix (Mutagen treats relative paths as
-// relative to the remote user's home).
-func HubBundleDataPath(bundle, id string) string {
-	return fmt.Sprintf(".flok/bundles/%s/data/%s", bundle, id)
+// RemoteSyncPath returns the Mutagen endpoint path for a tracked path: its
+// natural location on the hub. A tilde path becomes a path relative to the
+// remote home (Mutagen resolves relative endpoints against it), mirroring tilde
+// semantics across machines; an absolute path maps to the same absolute path.
+func RemoteSyncPath(tildePath string) string {
+	if tildePath == "~" {
+		return "."
+	}
+	if strings.HasPrefix(tildePath, "~/") {
+		return strings.TrimPrefix(tildePath, "~/")
+	}
+	return tildePath
+}
+
+// RemoteDirNonEmpty reports whether the natural location of tildePath already
+// exists on the hub and contains files. Used to guard against silently merging
+// a local folder into existing hub data on add.
+func (h *Hub) RemoteDirNonEmpty(tildePath string) (bool, error) {
+	p := remoteShellPath(tildePath)
+	out, err := h.ssh(fmt.Sprintf(`if [ -d %s ] && [ -n "$(ls -A %s 2>/dev/null)" ]; then echo nonempty; else echo empty; fi`, p, p))
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) == "nonempty", nil
+}
+
+// remoteShellPath returns a shell expression (for the remote login shell) that
+// expands to the natural location of tildePath on the hub, with the
+// user-controlled portion single-quoted to prevent shell injection.
+func remoteShellPath(tildePath string) string {
+	if tildePath == "~" {
+		return `"$HOME"`
+	}
+	if strings.HasPrefix(tildePath, "~/") {
+		return `"$HOME"/` + shellQuote(strings.TrimPrefix(tildePath, "~/"))
+	}
+	return shellQuote(tildePath)
+}
+
+// shellQuote single-quotes s for safe interpolation into a /bin/sh command.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

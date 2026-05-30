@@ -22,19 +22,29 @@ type fakeService struct {
 	getBundle  []struct{ bundle string; force bool }
 	dropBundle []string
 	dropPath   []struct{ bundle, tilde string }
-	addPath    []struct{ bundle, raw string }
+	addPath    []struct {
+		bundle, raw string
+		force       bool
+	}
 	removePath []struct{ bundle, tilde string }
 	newBundle  []string
 
-	nonEmpty bool // SyncPath/GetBundle return ErrLocalNonEmpty unless force
+	nonEmpty    bool // SyncPath/GetBundle return ErrLocalNonEmpty unless force
+	hubNonEmpty bool // AddPath returns ErrHubNonEmpty unless force
 }
 
 func (f *fakeService) NewBundle(addr, name string) error {
 	f.newBundle = append(f.newBundle, name)
 	return nil
 }
-func (f *fakeService) AddPath(addr, bundle, raw string) (hub.PathEntry, string, error) {
-	f.addPath = append(f.addPath, struct{ bundle, raw string }{bundle, raw})
+func (f *fakeService) AddPath(addr, bundle, raw string, force bool) (hub.PathEntry, string, error) {
+	f.addPath = append(f.addPath, struct {
+		bundle, raw string
+		force       bool
+	}{bundle, raw, force})
+	if f.hubNonEmpty && !force {
+		return hub.PathEntry{}, "", actions.ErrHubNonEmpty{Path: raw}
+	}
 	return hub.PathEntry{TildePath: raw}, "flok-x", nil
 }
 func (f *fakeService) RemovePath(addr, bundle, tilde string) (string, error) {
@@ -286,6 +296,35 @@ func TestRemoveKeyOnBundleRowIsNoop(t *testing.T) {
 	}
 	if !m.statusErr {
 		t.Fatalf("expected a hint status when x is pressed on a bundle row")
+	}
+}
+
+func TestAddPathHubNonEmptyConfirmFlow(t *testing.T) {
+	f := &fakeService{hubNonEmpty: true}
+	m := loadedModel(f)
+	m, _ = upd(m, runeKey("a")) // open add-path for bundle "proj"
+	m, _ = upd(m, runeKey("~/dev/new"))
+	m, cmd := upd(m, keyEnter)
+	res, ok := actionResult(cmd)
+	if !ok || res.err == nil {
+		t.Fatalf("expected a failing actionDoneMsg (hub non-empty), got %+v ok=%v", res, ok)
+	}
+	// Feeding it back should offer a merge confirm, not dead-end.
+	m, _ = upd(m, res)
+	if m.mode != modeConfirm || m.confirmKind != confirmForceAddPath {
+		t.Fatalf("hub-non-empty add should offer a merge confirm, got mode=%d kind=%d", m.mode, m.confirmKind)
+	}
+	// Confirm: retry must pass force=true.
+	_, cmd2 := upd(m, runeKey("y"))
+	actionResult(cmd2)
+	if len(f.addPath) != 2 {
+		t.Fatalf("want 2 AddPath calls (try + force), got %d", len(f.addPath))
+	}
+	if f.addPath[0].force || !f.addPath[1].force {
+		t.Fatalf("first add should be force=false, retry force=true, got %+v", f.addPath)
+	}
+	if f.addPath[1].bundle != "proj" || f.addPath[1].raw != "~/dev/new" {
+		t.Fatalf("retry should reuse bundle+raw, got %+v", f.addPath[1])
 	}
 }
 
