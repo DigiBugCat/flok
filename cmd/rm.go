@@ -30,7 +30,11 @@ The local files on this machine are NOT deleted; only the sync is stopped.`,
 		if err != nil {
 			return err
 		}
-		if err := actions.RemovePath(cfg.Hub, name, tildePath); err != nil {
+		warn, err := actions.RemovePath(cfg.Hub, name, tildePath)
+		if warn != "" {
+			fmt.Printf("warning: %s\n", warn)
+		}
+		if err != nil {
 			return err
 		}
 		fmt.Printf("removed %s from %s\n", tildePath, name)

@@ -353,7 +353,7 @@ func (m model) newBundleCmd(name string) tea.Cmd {
 func (m model) removePathCmd(bundle string, p pathView) tea.Cmd {
 	svc, addr := m.svc, m.hubAddr
 	return func() tea.Msg {
-		if err := svc.RemovePath(addr, bundle, p.Tilde); err != nil {
+		if _, err := svc.RemovePath(addr, bundle, p.Tilde); err != nil {
 			return actionDoneMsg{err: err}
 		}
 		return actionDoneMsg{summary: fmt.Sprintf("removed %s from %s", p.Tilde, bundle), refresh: true}
@@ -746,6 +746,11 @@ func (m *model) rebuildRows() {
 		}
 	}
 	m.rows = rows
+	// Collapsing (notably "C" / collapse-all) shrinks the row set; keep the
+	// cursor in range so the next key that indexes m.rows can't panic.
+	if m.cursor >= len(m.rows) {
+		m.cursor = max(0, len(m.rows)-1)
+	}
 }
 
 // ---- Styles ----
@@ -799,7 +804,21 @@ func (m model) View() string {
 		b.WriteString("\n\n")
 	}
 	b.WriteString(m.footerView())
-	return b.String()
+	out := b.String()
+
+	// Render hardening. Two terminal-renderer hazards produce the duplicated /
+	// "ghost" footer lines some terminals show: (1) a line wider than the
+	// terminal wraps to extra physical rows that Bubble Tea's line accounting
+	// misses, and (2) frames of varying height leave stale lines behind. Bound
+	// every line to the width so nothing wraps, then pad to the full height so
+	// each frame repaints the same region.
+	if m.width > 0 {
+		out = lipgloss.NewStyle().MaxWidth(m.width).Render(out)
+	}
+	if pad := m.height - lipgloss.Height(out); pad > 0 {
+		out += strings.Repeat("\n", pad)
+	}
+	return out
 }
 
 func (m model) headerView() string {
@@ -1037,8 +1056,11 @@ func (m model) footerView() string {
 		return sep + "\n" + renderHints([]hint{{"y", "yes"}, {"n", "no"}})
 	case m.state == stateError:
 		return sep + "\n" + renderHints([]hint{{"H", "set hub"}, {"r", "retry"}, {"q", "quit"}})
+	case m.state == stateLoaded && len(m.bundles) == 0:
+		// Nothing to navigate or act on yet — only advertise keys that work.
+		return sep + "\n" + renderHints([]hint{{"n", "new"}, {"H", "hub"}, {"r", "refresh"}, {"q", "quit"}})
 	case m.state == stateLoaded:
-		nav := renderHints([]hint{{"↑↓", "move"}, {"⏎", "expand"}, {"tab", "toggle"}, {"r", "refresh"}, {"q", "quit"}})
+		nav := renderHints([]hint{{"↑↓", "move"}, {"⏎", "expand"}, {"tab", "toggle"}, {"E/C", "exp/col all"}, {"r", "refresh"}, {"q", "quit"}})
 		act := renderHints([]hint{{"s", "sync"}, {"d", "drop"}, {"a", "add"}, {"x", "rm"}, {"n", "new"}, {"H", "hub"}})
 		return sep + "\n" + nav + "\n" + act
 	default:

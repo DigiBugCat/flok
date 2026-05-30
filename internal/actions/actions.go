@@ -49,7 +49,7 @@ func (e ErrLocalNonEmpty) Error() string {
 type Service interface {
 	NewBundle(addr, name string) error
 	AddPath(addr, bundle, rawLocalPath string) (hub.PathEntry, string, error)
-	RemovePath(addr, bundle, tildePath string) error
+	RemovePath(addr, bundle, tildePath string) (warn string, err error)
 	GetBundle(addr, bundle string, force bool) ([]SyncResult, error)
 	SyncPath(addr, bundle string, e hub.PathEntry, force bool) (SyncStatus, error)
 	DropBundle(addr, bundle string) (stopped int, warnings []string, err error)
@@ -63,7 +63,7 @@ func (Real) NewBundle(addr, name string) error { return NewBundle(addr, name) }
 func (Real) AddPath(addr, bundle, rawLocalPath string) (hub.PathEntry, string, error) {
 	return AddPath(addr, bundle, rawLocalPath)
 }
-func (Real) RemovePath(addr, bundle, tildePath string) error {
+func (Real) RemovePath(addr, bundle, tildePath string) (string, error) {
 	return RemovePath(addr, bundle, tildePath)
 }
 func (Real) GetBundle(addr, bundle string, force bool) ([]SyncResult, error) {
@@ -140,15 +140,19 @@ func AddPath(addr, bundle, rawLocalPath string) (hub.PathEntry, string, error) {
 // RemovePath removes a path from a bundle on the hub and terminates this
 // machine's sync session for it. The local files are not deleted. The local
 // session is torn down first (best-effort) so a hub-side removal failure leaves
-// no dangling session pointing at a path the hub no longer tracks.
-func RemovePath(addr, bundle, tildePath string) error {
+// no dangling session pointing at a path the hub no longer tracks. A non-fatal
+// failure to terminate the local session is returned as warn (the removal still
+// proceeds), so callers can surface it without treating it as an error.
+func RemovePath(addr, bundle, tildePath string) (warn string, err error) {
 	if err := hub.ValidateBundleName(bundle); err != nil {
-		return err
+		return "", err
 	}
-	// Best-effort: Terminate is a no-op for a session that doesn't exist, so a
-	// path that was never synced here removes cleanly.
-	_ = mutagen.Terminate(paths.SessionName(bundle, tildePath))
-	return hub.New(addr).RemovePath(bundle, tildePath)
+	// Terminate is a no-op for a session that doesn't exist, so a path that was
+	// never synced here removes cleanly.
+	if terr := mutagen.Terminate(paths.SessionName(bundle, tildePath)); terr != nil {
+		warn = fmt.Sprintf("terminating local session: %v", terr)
+	}
+	return warn, hub.New(addr).RemovePath(bundle, tildePath)
 }
 
 // GetBundle pulls every path in a bundle onto this machine, starting a Mutagen

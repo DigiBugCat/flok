@@ -37,9 +37,9 @@ func (f *fakeService) AddPath(addr, bundle, raw string) (hub.PathEntry, string, 
 	f.addPath = append(f.addPath, struct{ bundle, raw string }{bundle, raw})
 	return hub.PathEntry{TildePath: raw}, "flok-x", nil
 }
-func (f *fakeService) RemovePath(addr, bundle, tilde string) error {
+func (f *fakeService) RemovePath(addr, bundle, tilde string) (string, error) {
 	f.removePath = append(f.removePath, struct{ bundle, tilde string }{bundle, tilde})
-	return nil
+	return "", nil
 }
 func (f *fakeService) GetBundle(addr, bundle string, force bool) ([]actions.SyncResult, error) {
 	f.getBundle = append(f.getBundle, struct{ bundle string; force bool }{bundle, force})
@@ -374,6 +374,30 @@ func TestActionRefreshTriggersReload(t *testing.T) {
 	if _, ok := msgs[0].(loadedMsg); !ok {
 		t.Fatalf("reload cmd should produce loadedMsg, got %T", msgs[0])
 	}
+}
+
+// Regression: collapse-all ("C") while the cursor sat on a path row used to
+// leave m.cursor past the end of the shrunken row set, panicking on the next
+// tree key. rebuildRows must clamp the cursor.
+func TestCollapseAllClampsCursorNoPanic(t *testing.T) {
+	f := &fakeService{}
+	m := onPathRow(loadedModel(f)) // expanded; cursor on the path row (index 1)
+	if m.cursor != 1 || len(m.rows) != 2 {
+		t.Fatalf("setup: want cursor=1 rows=2, got cursor=%d rows=%d", m.cursor, len(m.rows))
+	}
+	m, _ = upd(m, runeKey("C")) // collapse all -> rows shrink to 1
+	if m.cursor >= len(m.rows) {
+		t.Fatalf("cursor not clamped after collapse-all: cursor=%d rows=%d", m.cursor, len(m.rows))
+	}
+	// The next tree key must not panic; on the (now) bundle row, s syncs the bundle.
+	_, cmd := upd(m, runeKey("s"))
+	actionResult(cmd)
+	if len(f.getBundle) != 1 {
+		t.Fatalf("after clamp, s on bundle row should call GetBundle once, got %d", len(f.getBundle))
+	}
+	// enter (expandCursor) and tab (toggleCursor) must also be safe.
+	m2, _ := upd(m, keyEnter)
+	_, _ = upd(m2, tea.KeyMsg{Type: tea.KeyTab})
 }
 
 func TestBusyIgnoresActionKeys(t *testing.T) {
